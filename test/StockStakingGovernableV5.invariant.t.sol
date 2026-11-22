@@ -145,6 +145,19 @@ contract StocksStakingInvariantTest is Test {
         assertEq(handler.unexpectedRedeemReverts(), 0, "a redemption reverted for an unexpected reason");
     }
 
+    /// @dev A redemption never grows the duration-cut record and never moves the protection across the ten-times
+    /// bar: taking stock out of the stream neither ends the protection nor extends it (Sherlock #28 fix review).
+    function invariant_RedemptionNeverMovesTheDurationCutProtection() public view {
+        assertEq(handler.cutRecordGrewOnRedemption(), 0, "a redemption grew the duration-cut record");
+        assertEq(handler.protectionSideFlippedOnRedemption(), 0, "a redemption moved the protection across the bar");
+        assertEq(handler.cutRecordScaledUnevenly(), 0, "a redemption scaled the two recorded values differently");
+    }
+
+    /// @dev A liquidation that empties the stream leaves no leftover recorded for a later restart to protect.
+    function invariant_EmptyingLiquidationLeavesNoRecordedLeftover() public view {
+        assertEq(handler.leftoverRecordedAfterEmptyingLiquidation(), 0, "a leftover survived an emptying liquidation");
+    }
+
     /// @dev Every exit leaves the holders who stay with at least the same redeemable stock per TST.
     function invariant_RedemptionNeverLowersTheRateForThoseWhoStay() public view {
         assertEq(handler.rateFellForRemainingHolders(), 0, "a redemption lowered the rate for remaining holders");
