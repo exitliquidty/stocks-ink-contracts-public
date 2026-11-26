@@ -41,16 +41,9 @@ contract StocksStakingHandler is Test {
     uint256 public unexpectedRedeemReverts;
     /// @dev Bumped when a redemption lowered the redeemable-per-TST rate for the holders who stay (must never happen).
     uint256 public rateFellForRemainingHolders;
-    /// @dev Bumped when a redemption made either side of the duration-cut protection test grow (must never happen).
-    uint256 public cutRecordGrewOnRedemption;
-    /// @dev Bumped when a redemption moved the protection from one side of the ten-times bar to the other
-    /// (must never happen; Sherlock #28 fix review).
-    uint256 public protectionSideFlippedOnRedemption;
-    /// @dev Bumped when a redemption scaled the two recorded values by different factors, beyond what integer
-    /// division alone can explain (must never happen).
-    uint256 public cutRecordScaledUnevenly;
-    /// @dev Bumped when a liquidation that emptied the stream left a leftover recorded (must never happen).
-    uint256 public leftoverRecordedAfterEmptyingLiquidation;
+    /// @dev Bumped when a call left a reward period with more time to run than `rewardsDuration` (must never
+    /// happen: a duration cut re-times the running period; Sherlock #28 fix review).
+    uint256 public timeLeftExceededTheDuration;
 
     constructor(
         MockERC20 _tst,
@@ -123,12 +116,6 @@ contract StocksStakingHandler is Test {
         tst.mint(who, amount);
         totalTstMinted += amount;
 
-        // Recognise whatever has already arrived, so the duration-cut record read here is the one the redemption
-        // itself starts from (a redemption begins by recognising arrivals, which legitimately adds to the inflows).
-        try staking.notifyRewardAmount() {} catch {}
-        uint256 cutLeftoverBefore = staking.leftoverAtDurationCut();
-        uint256 cutInflowsBefore = staking.inflowsSinceDurationCut();
-
         uint256[3] memory earnedBefore;
         for (uint256 i = 0; i < 3; i++) {
             earnedBefore[i] = staking.pendingReward(actors[i]);
@@ -147,7 +134,6 @@ contract StocksStakingHandler is Test {
                 if (staking.pendingReward(actors[i]) != earnedBefore[i]) earnedRewardViolations++;
             }
             if (out != qOut) quoteMismatches++;
-            _checkCutRecord(cutLeftoverBefore, cutInflowsBefore);
             if (balanceBefore - wrapper.balanceOf(address(staking)) != out + qProtocol) balanceDeltaMismatches++;
             uint256 supplyAfter = staking.nonBurnedSupply();
             if (supplyAfter > 0) {
@@ -167,26 +153,6 @@ contract StocksStakingHandler is Test {
                 unexpectedRedeemReverts++;
             }
         }
-    }
-
-    /// @dev After a redemption: neither recorded value may have grown, and the protection must sit on the same
-    /// side of the ten-times bar as before. Cases within a rounding error of the bar are not judged.
-    function _checkCutRecord(uint256 leftoverBefore, uint256 inflowsBefore) internal {
-        uint256 leftoverAfter = staking.leftoverAtDurationCut();
-        uint256 inflowsAfter = staking.inflowsSinceDurationCut();
-        if (leftoverAfter > leftoverBefore || inflowsAfter > inflowsBefore) cutRecordGrewOnRedemption++;
-        uint256 bar = leftoverBefore * 10;
-        uint256 gap = bar > inflowsBefore ? bar - inflowsBefore : inflowsBefore - bar;
-        if (gap > bar / 1e6 + 1e6 && (leftoverAfter * 10 >= inflowsAfter) != (bar >= inflowsBefore)) {
-            protectionSideFlippedOnRedemption++;
-        }
-        // Both values are multiplied by the same fraction and rounded down, so the cross products can differ by
-        // less than the larger of the two starting values, and by nothing more.
-        uint256 x = inflowsAfter * leftoverBefore;
-        uint256 y = inflowsBefore * leftoverAfter;
-        uint256 diff = x > y ? x - y : y - x;
-        uint256 larger = leftoverBefore > inflowsBefore ? leftoverBefore : inflowsBefore;
-        if (diff > larger) cutRecordScaledUnevenly++;
     }
 
     // --- Organic treasury inflow ------------------------------------------------------------------
@@ -211,8 +177,24 @@ contract StocksStakingHandler is Test {
 
     function governorSetDuration(uint256 durationDays) external {
         durationDays = bound(durationDays, 1, 365);
+        uint256[3] memory earnedBefore;
+        for (uint256 i = 0; i < 3; i++) {
+            earnedBefore[i] = staking.pendingReward(actors[i]);
+        }
         vm.prank(governor);
         staking.setRewardsDuration(durationDays * 1 days);
+        // Changing the duration re-times what is still to come; it never changes what has been earned.
+        for (uint256 i = 0; i < 3; i++) {
+            if (staking.pendingReward(actors[i]) != earnedBefore[i]) earnedRewardViolations++;
+        }
+        checkTimeLeft();
+    }
+
+    /// @dev The time a period has left, on the reward clock, never exceeds the governed duration.
+    function checkTimeLeft() public {
+        uint256 clock = staking.rewardsPaused() ? staking.pausedAt() : block.timestamp;
+        uint256 finish = staking.periodFinish();
+        if (finish > clock && finish - clock > staking.rewardsDuration()) timeLeftExceededTheDuration++;
     }
 
     function governorLiquidate(uint256 durationIntervals) external {
@@ -226,13 +208,7 @@ contract StocksStakingHandler is Test {
         // liquidate (everything is vested) -- that's correct behavior, not a precondition this
         // handler should try to predict and dodge in advance.
         vm.prank(governor);
-        try staking.liquidateTreasury(durationIntervals) {
-            // A liquidation that leaves no stream leaves no leftover to protect either. Anything above dust
-            // here would be a record of stock that has gone (Sherlock #28 fix review).
-            if (staking.rewardRate() == 0 && staking.leftoverAtDurationCut() > 1e12) {
-                leftoverRecordedAfterEmptyingLiquidation++;
-            }
-        } catch {}
+        try staking.liquidateTreasury(durationIntervals) {} catch {}
     }
 
     // Permissionless, callable by anyone at any time -- exercises repeated partial claims

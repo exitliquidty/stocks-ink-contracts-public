@@ -147,8 +147,7 @@ contract StocksStaking is ReentrancyGuard {
 
     /// @dev Inflows restart the reward period once those added since the last start or restart total at least
     /// 1/10 of what is still left to stream. Below that they are added to the time remaining, so dust donations
-    /// cannot keep pushing the period out. The same 1/10 bar decides how long a restart keeps protecting the
-    /// leftover from a duration cut (see `leftoverAtDurationCut`).
+    /// cannot keep pushing the period out.
     uint256 private constant MATERIAL_INFLOW_DIVISOR = 10;
 
     /// @notice Shortest reward period governance may set.
@@ -201,21 +200,8 @@ contract StocksStaking is ReentrancyGuard {
     /// @notice Inflows added to the running period without restarting it, since it last started or restarted.
     /// @dev Judging each inflow on its own let a material amount be split into immaterial pieces (Sherlock
     /// review). Not reduced when a redemption or liquidation shrinks the stream: a smaller leftover only makes
-    /// the next restart come sooner, and a restart never shortens the vesting of a leftover worth protecting.
+    /// the next restart come sooner, and a restart never shortens vesting.
     uint256 public inflowsSinceRestart;
-    /// @notice What the running period still had to stream when governance last cut `rewardsDuration` below the
-    /// time that period had left. Zero when the last duration change was not such a cut.
-    /// @dev A restart keeps the old period's end only to stop this amount being compressed into the shorter
-    /// duration (round 24). The protection lapses once the inflows since the cut reach ten times it: by then the
-    /// old window would mostly be delaying new money, and a leftover that small is dust next to it (Sherlock #28
-    /// and its fix review). Measured once, at the cut, so that inflows landing in the protected window cannot
-    /// themselves become the thing being protected, which is how a few wei a second could otherwise pin it.
-    /// A liquidation or redemption that takes stock out of the stream scales it, together with
-    /// `inflowsSinceDurationCut`, by the share of the stream that is left: a leftover that has left is no longer
-    /// protected, and what remains is protected exactly as before.
-    uint256 public leftoverAtDurationCut;
-    /// @notice Stock added to the stream since governance last changed `rewardsDuration`.
-    uint256 public inflowsSinceDurationCut;
 
     /// @notice Whether governance has paused the reward stream.
     bool public rewardsPaused;
@@ -481,11 +467,14 @@ contract StocksStaking is ReentrancyGuard {
         emit RewardsPausedSet(paused);
     }
 
-    /// @notice Changes the reward period for future periods. Governor only.
-    /// @dev Does not touch the period already running. A later restart runs over the time still left rather
-    /// than the new, shorter period while what that period had left at the cut is still worth protecting: until
-    /// the inflows since the cut reach ten times it. A zero or dust leftover therefore gives no protection, and a
-    /// real one is never compressed by anyone who has not delivered ten times its value.
+    /// @notice Changes the reward period. Governor only.
+    /// @dev A longer duration leaves the running period alone and applies from the next start or restart. A
+    /// duration shorter than the time the running period has left re-times that period: what it still has to
+    /// stream is spread over the new duration, starting now. The time left on a period can therefore never
+    /// exceed `rewardsDuration`, which is what lets a restart run over `rewardsDuration` without ever
+    /// shortening vesting. A cut does speed up what is already streaming, so someone who stakes ahead of a
+    /// large cut earns that part sooner. That is governance's decision; smaller cuts limit it (Sherlock #28
+    /// fix review).
     /// @param newDuration The new period: a whole number of days, from 1 to 365.
     function setRewardsDuration(uint256 newDuration) external onlyGovernor {
         if (
@@ -494,14 +483,18 @@ contract StocksStaking is ReentrancyGuard {
         ) {
             revert InvalidGovernableRewardsDuration();
         }
-        // Takes effect at the next period start or restart; the running period is left alone. A cut below the
-        // time it has left records what it still owes, so restarts protect exactly that (see
-        // `leftoverAtDurationCut`). While paused the reward clock stands at `pausedAt`, and the period's end is
-        // pushed out by the pause on resume, so the time left is measured from there.
-        uint256 clock = rewardsPaused ? pausedAt : block.timestamp;
+        // Rewards earned so far are credited at the old rate before the rate can change.
+        rewardPerTokenStored = rewardPerToken();
+        lastUpdateTime = lastTimeRewardApplicable();
+        // While paused the reward clock stands at `pausedAt`, and the period's end is pushed out by the pause
+        // on resume, so the time left is measured on that clock.
+        uint256 clock = _rewardClockNow();
         uint256 remaining = periodFinish > clock ? periodFinish - clock : 0;
-        leftoverAtDurationCut = newDuration < remaining ? remaining * rewardRate : 0;
-        inflowsSinceDurationCut = 0;
+        if (newDuration < remaining) {
+            // Anything lost to the division stays in the treasury.
+            rewardRate = remaining * rewardRate / newDuration;
+            periodFinish = clock + newDuration;
+        }
         emit RewardsDurationSet(rewardsDuration, newDuration);
         rewardsDuration = newDuration;
     }
@@ -585,7 +578,6 @@ contract StocksStaking is ReentrancyGuard {
             // In practice this zeroes the rate, since everything not yet vested was committed.
             uint256 reduction = stockCommitted < outstanding ? stockCommitted : outstanding;
             rewardRate = (outstanding - reduction) / remaining;
-            _scaleDurationCutRecord(outstanding - reduction, outstanding);
         }
 
         _notifyReward();
@@ -766,30 +758,12 @@ contract StocksStaking is ReentrancyGuard {
         if (fromStream > 0 && remaining > 0) {
             if (fromStream > outstanding) fromStream = outstanding;
             rewardRate = (outstanding - fromStream) / remaining;
-            _scaleDurationCutRecord(outstanding - fromStream, outstanding);
         }
-    }
-
-    /// @dev Called when a liquidation or a redemption takes stock out of the stream. Scales both sides of the
-    /// duration-cut protection test, the leftover recorded at the cut and the inflows counted since, by the share
-    /// of the stream that is left. Taking stock out therefore neither ends the protection nor extends it, and an
-    /// emptied stream leaves nothing recorded.
-    /// @param streamLeft What is still due to be streamed after the stock has left.
-    /// @param streamBefore What was due to be streamed before.
-    function _scaleDurationCutRecord(uint256 streamLeft, uint256 streamBefore) private {
-        if (streamBefore == 0) {
-            leftoverAtDurationCut = 0;
-            return;
-        }
-        leftoverAtDurationCut = leftoverAtDurationCut * streamLeft / streamBefore;
-        inflowsSinceDurationCut = inflowsSinceDurationCut * streamLeft / streamBefore;
     }
 
     /// @dev Brings the accumulator up to date, then adds any newly arrived stock to the stream. After the period
-    /// has ended the inflow starts a new one. During a period a material inflow restarts it over `rewardsDuration`,
-    /// or over the time left when that is longer and the leftover from a duration cut is still protected (see
-    /// `leftoverAtDurationCut`); an immaterial one is spread over the time left. Does nothing with new stock while
-    /// rewards are paused.
+    /// has ended the inflow starts a new one. During a period a material inflow restarts it over `rewardsDuration`;
+    /// an immaterial one is spread over the time left. Does nothing with new stock while rewards are paused.
     function _notifyReward() internal {
         // Bring the accumulator up to date before anything that affects the rate.
         rewardPerTokenStored = rewardPerToken();
@@ -806,7 +780,6 @@ contract StocksStaking is ReentrancyGuard {
         if (currentBalance <= lastNotifiedBalance) return;
         uint256 reward = currentBalance - lastNotifiedBalance;
         lastNotifiedBalance = currentBalance;
-        inflowsSinceDurationCut += reward;
 
         // No period is running: the arrival starts a fresh one over the full duration.
         if (block.timestamp >= periodFinish) {
@@ -821,24 +794,13 @@ contract StocksStaking is ReentrancyGuard {
             // alone, so splitting one inflow into many cannot avoid the restart.
             uint256 added = inflowsSinceRestart + reward;
             if (added * MATERIAL_INFLOW_DIVISOR >= leftover) {
-                // A restart must never SHORTEN the vesting of a leftover worth protecting. Spreading it over a
-                // longer window is exactly what makes the restart rule a defence against late staking: a
-                // latecomer cannot capture what is already in the pot without staying for it. If governance
-                // cuts `rewardsDuration` below the time left on the current period, restarting over the raw
-                // new duration would compress that leftover instead, and since the restart trigger is
-                // permissionless anyone could stake, force it, and collect the compressed stream. So while the
-                // leftover recorded at the cut is still material next to everything added since (at least a
-                // tenth of it, the same bar an inflow has to clear above), the restart keeps the time left.
-                // Once the inflows since the cut pass ten times that leftover the protection lapses and the
-                // period runs over `rewardsDuration`: the old window would by then be delaying mostly new money
-                // (Sherlock #28: a zero or dust leftover, a few wei a second kept alive by tiny deposits, must
-                // not pin a stale window over the next real inflow). Compressing a real leftover this way costs
-                // the restarter ten times what the leftover is worth, so it is no way to capture it.
-                bool leftoverProtected = remaining > rewardsDuration
-                    && leftoverAtDurationCut * MATERIAL_INFLOW_DIVISOR >= inflowsSinceDurationCut;
-                uint256 restartDuration = leftoverProtected ? remaining : rewardsDuration;
-                rewardRate = (reward + leftover) / restartDuration;
-                periodFinish = block.timestamp + restartDuration;
+                // A restart never shortens vesting: the time left cannot exceed `rewardsDuration`, because
+                // `setRewardsDuration` re-times the running period whenever governance cuts the duration below
+                // it. Spreading the leftover over the full duration again is what makes the restart rule a
+                // defence against late staking: a latecomer cannot collect what is already in the pot without
+                // staying for it.
+                rewardRate = (reward + leftover) / rewardsDuration;
+                periodFinish = block.timestamp + rewardsDuration;
                 inflowsSinceRestart = 0;
             } else {
 

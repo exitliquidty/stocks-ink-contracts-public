@@ -15,10 +15,10 @@ import {MockHookV5} from "./mocks/MockHookV5.sol";
 /// `max(rewardsDuration, remaining)`. Repeated 1-wei inflows kept a zero-rate window alive and the next real
 /// inflow vested over that window instead of the duration governance had set.
 ///
-/// The fix: `setRewardsDuration` records what the running period still owed when the duration is cut below the
-/// time it had left, and a restart keeps that time only until the inflows since the cut reach ten times the
-/// recorded leftover (mirroring the materiality bar). A zero or dust leftover is therefore not protected and the
-/// period starts fresh over `rewardsDuration`. The longer-of-the-two rule still holds for a leftover worth it.
+/// The fix: a restart always runs over `rewardsDuration`. That never shortens vesting, because
+/// `setRewardsDuration` re-times the running period whenever governance cuts the duration below the time it has
+/// left, so no period ever has more time to run than `rewardsDuration`. A dust-held window therefore cannot
+/// outlast the duration governance set.
 contract SherlockStakingZeroRateRestartTest is Test {
     MockERC20 tst;
     MockERC20 stock;
@@ -139,39 +139,18 @@ contract SherlockStakingZeroRateRestartTest is Test {
         assertApproxEqAbs(staking.pendingReward(staker) - earnedBefore, 100e18, 1e7, "whole inflow vested in 1 day");
     }
 
-    /// @dev The protection the longer-of-the-two rule exists for is untouched: with a real leftover, lowering
-    /// the duration below the time left still restarts over the time left.
-    function test_WithLeftover_RestartStillNeverShortensVesting() public {
+    /// @dev With a real leftover, cutting the duration below the time left re-times the running period at once,
+    /// and a later restart runs over the new duration.
+    function test_WithLeftover_ACutRetimesTheRunningPeriod() public {
         _realInflow(); // fresh 30-day period at a real rate
         vm.warp(_now() + 10 days); // 20 days left
-        vm.prank(governor);
-        staking.setRewardsDuration(1 days);
-        _realInflow(); // material: restarts
-        assertEq(staking.periodFinish() - _now(), 20 days, "leftover keeps its remaining schedule");
-    }
-
-    /// @dev The bar: the leftover recorded at the cut keeps its schedule until ten times it has arrived since. Above
-    /// that the restarter has paid more than ten times the leftover to compress it, which is no way to capture it.
-    function test_WithLeftover_OnlyAnInflowOverTenTimesItCompressesIt() public {
-        _realInflow(); // 100e18 over 30 days
-        vm.warp(_now() + 10 days); // leftover = 20/30 * 100e18 (minus rounding)
         uint256 leftover = (staking.periodFinish() - _now()) * staking.rewardRate();
         vm.prank(governor);
         staking.setRewardsDuration(1 days);
+        assertEq(staking.periodFinish() - _now(), 1 days, "the running period now ends after the new duration");
+        assertEq(staking.rewardRate(), leftover / uint256(1 days), "what was left is spread over the new duration");
 
-        // Exactly ten times the leftover: still protected (a tenth is material, as for inflows).
-        stock.mint(address(staking), leftover * 10);
-        staking.notifyRewardAmount();
-        assertEq(staking.periodFinish() - _now(), 20 days, "ten times the leftover keeps its schedule");
-
-        // The protection has now been used up (ten times the recorded leftover has arrived). An immaterial wei
-        // changes nothing, as it never does; the next MATERIAL inflow restarts over rewardsDuration.
-        stock.mint(address(staking), 1);
-        staking.notifyRewardAmount();
-        assertEq(staking.periodFinish() - _now(), 20 days, "an immaterial inflow never moves the period");
-        uint256 leftover2 = (staking.periodFinish() - _now()) * staking.rewardRate();
-        stock.mint(address(staking), leftover2 / 10 + 1);
-        staking.notifyRewardAmount();
-        assertEq(staking.periodFinish() - _now(), 1 days, "the next material inflow restarts fresh");
+        _realInflow(); // material: restarts
+        assertEq(staking.periodFinish() - _now(), 1 days, "a restart runs over the new duration");
     }
 }
