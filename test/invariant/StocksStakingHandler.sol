@@ -41,6 +41,9 @@ contract StocksStakingHandler is Test {
     uint256 public unexpectedRedeemReverts;
     /// @dev Bumped when a redemption lowered the redeemable-per-TST rate for the holders who stay (must never happen).
     uint256 public rateFellForRemainingHolders;
+    /// @dev Bumped when a call left a reward period with more time to run than `rewardsDuration` (must never
+    /// happen: a duration cut re-times the running period; Sherlock #28 fix review).
+    uint256 public timeLeftExceededTheDuration;
 
     constructor(
         MockERC20 _tst,
@@ -174,8 +177,24 @@ contract StocksStakingHandler is Test {
 
     function governorSetDuration(uint256 durationDays) external {
         durationDays = bound(durationDays, 1, 365);
+        uint256[3] memory earnedBefore;
+        for (uint256 i = 0; i < 3; i++) {
+            earnedBefore[i] = staking.pendingReward(actors[i]);
+        }
         vm.prank(governor);
         staking.setRewardsDuration(durationDays * 1 days);
+        // Changing the duration re-times what is still to come; it never changes what has been earned.
+        for (uint256 i = 0; i < 3; i++) {
+            if (staking.pendingReward(actors[i]) != earnedBefore[i]) earnedRewardViolations++;
+        }
+        checkTimeLeft();
+    }
+
+    /// @dev The time a period has left, on the reward clock, never exceeds the governed duration.
+    function checkTimeLeft() public {
+        uint256 clock = staking.rewardsPaused() ? staking.pausedAt() : block.timestamp;
+        uint256 finish = staking.periodFinish();
+        if (finish > clock && finish - clock > staking.rewardsDuration()) timeLeftExceededTheDuration++;
     }
 
     function governorLiquidate(uint256 durationIntervals) external {

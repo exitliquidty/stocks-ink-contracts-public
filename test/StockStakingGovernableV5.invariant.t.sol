@@ -145,6 +145,13 @@ contract StocksStakingInvariantTest is Test {
         assertEq(handler.unexpectedRedeemReverts(), 0, "a redemption reverted for an unexpected reason");
     }
 
+    /// @dev A reward period never has more time to run than `rewardsDuration`: a duration cut re-times the
+    /// running period, so a restart over `rewardsDuration` can never shorten vesting (Sherlock #28 fix review).
+    function invariant_TimeLeftNeverExceedsTheRewardsDuration() public {
+        handler.checkTimeLeft();
+        assertEq(handler.timeLeftExceededTheDuration(), 0, "a period had more time left than rewardsDuration");
+    }
+
     /// @dev Every exit leaves the holders who stay with at least the same redeemable stock per TST.
     function invariant_RedemptionNeverLowersTheRateForThoseWhoStay() public view {
         assertEq(handler.rateFellForRemainingHolders(), 0, "a redemption lowered the rate for remaining holders");
